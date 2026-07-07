@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Suivi des délais de traitement</title>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --paper:#f4f1e8; --paper-dark:#e9e3d3; --ink:#1c2b3a; --ink-soft:#59697a;
+    --rule:#c9bfa5; --gold:#a5822a;
+    --c1:#a3362b; --c2:#2f6e4f; --c3:#2b5b8a; --c4:#8a5a2b; --c5:#5a4a8a; --c6:#8a4a6a; --c7:#3a7a7a;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;background:var(--paper);color:var(--ink);font-family:'Space Grotesk',sans-serif;}
+  body{padding:18px 22px 28px;}
+
+  .masthead{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--ink);padding-bottom:10px;margin-bottom:14px;}
+  .masthead h1{font-size:19px;font-weight:700;margin:0;}
+  .eyebrow{font-family:'IBM Plex Mono',monospace;font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--gold);margin-bottom:3px;}
+  .meta{font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--ink-soft);text-align:right;}
+
+  .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;}
+  select{font-family:'IBM Plex Mono',monospace;font-size:12px;background:var(--paper-dark);border:1px solid var(--rule);color:var(--ink);padding:6px 10px;border-radius:3px;}
+
+  .grid{display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-bottom:16px;}
+  @media(max-width:760px){.grid{grid-template-columns:1fr;}}
+
+  .panel{background:#fffdf8;border:1px solid var(--rule);border-radius:5px;padding:12px 14px;}
+  .panel .label{font-family:'IBM Plex Mono',monospace;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:6px;}
+  .panel .bignum{font-size:26px;font-weight:700;}
+  .panel .sub{font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--ink-soft);margin-top:2px;}
+  .panel .sub.up{color:var(--c1);}
+  .panel .sub.down{color:var(--c2);}
+
+  .stats-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;}
+
+  .legend{display:flex;flex-wrap:wrap;gap:10px;font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:var(--ink-soft);margin-top:8px;}
+  .legend span{display:inline-flex;align-items:center;gap:5px;}
+  .dot{width:9px;height:9px;border-radius:2px;display:inline-block;}
+
+  table{width:100%;border-collapse:collapse;font-family:'IBM Plex Mono',monospace;font-size:11px;}
+  th,td{padding:5px 8px;text-align:right;border-bottom:1px solid #ece6d6;}
+  th:first-child,td:first-child{text-align:left;}
+  th{color:var(--ink-soft);font-weight:600;text-transform:uppercase;font-size:10px;letter-spacing:.05em;}
+  .empty{font-family:'IBM Plex Mono',monospace;color:var(--ink-soft);font-size:12px;border:1px dashed var(--rule);padding:24px;text-align:center;border-radius:4px;}
+</style>
+</head>
+<body>
+
+  <div class="masthead">
+    <div>
+      <div class="eyebrow">Suivi mensuel &mdash; indicateurs de gestion</div>
+      <h1>Délais de traitement &amp; flux</h1>
+    </div>
+    <div class="meta" id="meta">en attente de données…</div>
+  </div>
+
+  <div class="filters">
+    <select id="perSel"><option value="__all__">Tous périmètres</option></select>
+    <select id="bureauSel"><option value="__all__">Tous bureaux</option></select>
+    <select id="celluleSel"><option value="__all__">Toutes cellules</option></select>
+  </div>
+
+  <div id="content"></div>
+
+<script>
+const COLORS = ['#a3362b','#2f6e4f','#2b5b8a','#8a5a2b','#5a4a8a','#8a4a6a','#3a7a7a'];
+let allRows = [];
+
+function num(v){ const n = parseFloat(v); return isNaN(n) ? 0 : n; }
+function periodKey(r){ return r.Annee + '-' + String(r.Mois).padStart(2,'0'); }
+function periodLabel(r){
+  const months=['Janv','Fév','Mars','Avr','Mai','Juin','Juil','Août','Sept','Oct','Nov','Déc'];
+  const m = parseInt(r.Mois,10);
+  return (months[m-1]||r.Mois) + ' ' + r.Annee;
+}
+
+function uniqueSorted(rows, field){
+  return [...new Set(rows.map(r=>r[field]).filter(Boolean))].sort();
+}
+
+function fillSelect(sel, values, keepValue){
+  const cur = keepValue !== undefined ? keepValue : sel.value;
+  sel.innerHTML = '';
+  const optAll = document.createElement('option');
+  optAll.value = '__all__'; optAll.textContent = sel.id==='perSel'?'Tous périmètres':sel.id==='bureauSel'?'Tous bureaux':'Toutes cellules';
+  sel.appendChild(optAll);
+  values.forEach(v=>{
+    const o = document.createElement('option'); o.value=v; o.textContent=v; sel.appendChild(o);
+  });
+  if([...sel.options].some(o=>o.value===cur)) sel.value = cur;
+}
+
+function currentFilters(){
+  return {
+    per: document.getElementById('perSel').value,
+    bureau: document.getElementById('bureauSel').value,
+    cellule: document.getElementById('celluleSel').value
+  };
+}
+
+function applyFilters(rows, f){
+  return rows.filter(r =>
+    (f.per==='__all__' || r.Perimetre===f.per) &&
+    (f.bureau==='__all__' || r.Bureau===f.bureau) &&
+    (f.cellule==='__all__' || r.Cellule===f.cellule)
+  );
+}
+
+function render(){
+  const f = currentFilters();
+
+  // cascade options
+  fillSelect(document.getElementById('perSel'), uniqueSorted(allRows,'Perimetre'), f.per);
+  const rowsForBureau = f.per==='__all__' ? allRows : allRows.filter(r=>r.Perimetre===f.per);
+  fillSelect(document.getElementById('bureauSel'), uniqueSorted(rowsForBureau,'Bureau'), f.bureau);
+  const rowsForCellule = applyFilters(allRows, {per:f.per, bureau:f.bureau, cellule:'__all__'});
+  fillSelect(document.getElementById('celluleSel'), uniqueSorted(rowsForCellule,'Cellule'), f.cellule);
+
+  document.getElementById('meta').textContent = allRows.length + ' relevés mensuels';
+
+  const rows = applyFilters(allRows, f);
+  const content = document.getElementById('content');
+  content.innerHTML = '';
+
+  if(rows.length===0){
+    content.innerHTML = '<div class="empty">Aucune donnée pour le moment. Importez votre tableau Excel dans la table Grist (colonnes Périmètre, Bureau, Cellule, Mois, Année, Flux, Stock, Délai de traitement...).</div>';
+    return;
+  }
+
+  // determine grouping level: the finest level that is a specific selection
+  let groupField, groupRows;
+  if(f.cellule !== '__all__'){ groupField=null; }
+  else if(f.bureau !== '__all__'){ groupField='Cellule'; }
+  else if(f.per !== '__all__'){ groupField='Bureau'; }
+  else { groupField='Perimetre'; }
+
+  const periods = [...new Set(rows.map(periodKey))].sort();
+
+  // Build series: map of seriesName -> {periodKey: aggregatedRow(s)}
+  const seriesNames = groupField ? uniqueSorted(rows, groupField) : ['Sélection'];
+  const seriesData = {};
+  seriesNames.forEach(name=>{
+    seriesData[name] = {};
+    periods.forEach(pk=>{
+      const subset = groupField
+        ? rows.filter(r=>periodKey(r)===pk && r[groupField]===name)
+        : rows.filter(r=>periodKey(r)===pk);
+      if(subset.length){
+        seriesData[name][pk] = {
+          delai: subset.reduce((a,r)=>a+num(r.Delai_Traitement),0)/subset.length,
+          stock: subset.reduce((a,r)=>a+num(r.Stock),0),
+          entrants: subset.reduce((a,r)=>a+num(r.Flux_Entrants),0),
+          sortants: subset.reduce((a,r)=>a+num(r.Flux_Sortants),0),
+          efficience: subset.reduce((a,r)=>a+num(r.Efficience),0)/subset.length,
+          taux: subset.reduce((a,r)=>a+num(r.Taux_Traitement),0)/subset.length,
+          etpo: subset.reduce((a,r)=>a+num(r.ETPO),0),
+          evoEntrants: subset.reduce((a,r)=>a+num(r.Evolution_Flux_Entrants),0)/subset.length,
+          evoStock: subset.reduce((a,r)=>a+num(r.Evolution_Stock),0)/subset.length,
+          evoSortants: subset.reduce((a,r)=>a+num(r.Evolution_Flux_Sortants),0)/subset.length
+        };
+      }
+    });
+  });
+
+  // --- summary cards (aggregate over full selection, latest period) ---
+  const lastPeriod = periods[periods.length-1];
+  const prevPeriod = periods[periods.length-2];
+  const lastRows = rows.filter(r=>periodKey(r)===lastPeriod);
+  const prevRows = prevPeriod ? rows.filter(r=>periodKey(r)===prevPeriod) : [];
+  const avgDelaiLast = lastRows.length ? lastRows.reduce((a,r)=>a+num(r.Delai_Traitement),0)/lastRows.length : 0;
+  const avgDelaiPrev = prevRows.length ? prevRows.reduce((a,r)=>a+num(r.Delai_Traitement),0)/prevRows.length : null;
+  const stockLast = lastRows.reduce((a,r)=>a+num(r.Stock),0);
+  const entrantsLast = lastRows.reduce((a,r)=>a+num(r.Flux_Entrants),0);
+  const sortantsLast = lastRows.reduce((a,r)=>a+num(r.Flux_Sortants),0);
+  const tauxLast = lastRows.length ? (lastRows.reduce((a,r)=>a+num(r.Taux_Traitement),0)/lastRows.length) : 0;
+  const etpoLast = lastRows.reduce((a,r)=>a+num(r.ETPO),0);
+  const evoStockLast = lastRows.length ? lastRows.reduce((a,r)=>a+num(r.Evolution_Stock),0)/lastRows.length : 0;
+  const evoEntrantsLast = lastRows.length ? lastRows.reduce((a,r)=>a+num(r.Evolution_Flux_Entrants),0)/lastRows.length : 0;
+  const evoSortantsLast = lastRows.length ? lastRows.reduce((a,r)=>a+num(r.Evolution_Flux_Sortants),0)/lastRows.length : 0;
+  const fmtEvo = v => (v>0?'+':'') + v.toFixed(1) + '%';
+
+  const grid = document.createElement('div');
+  grid.className = 'grid';
+
+  // left: trend chart
+  const leftPanel = document.createElement('div');
+  leftPanel.className = 'panel';
+  leftPanel.innerHTML = `<div class="label">Délai de traitement (jours) — évolution mensuelle</div>
+    <svg id="trendSvg" width="100%" height="180" viewBox="0 0 1000 180" preserveAspectRatio="none"></svg>
+    <div class="legend" id="legendBox"></div>`;
+  grid.appendChild(leftPanel);
+
+  // right: summary card
+  const rightPanel = document.createElement('div');
+  rightPanel.className = 'panel';
+  const delta = avgDelaiPrev != null ? (avgDelaiLast - avgDelaiPrev) : null;
+  rightPanel.innerHTML = `
+    <div class="label">Délai moyen — ${lastPeriod ? periodLabelFromKey(lastPeriod) : ''}</div>
+    <div class="bignum">${avgDelaiLast.toFixed(1)} j</div>
+    ${delta!=null ? `<div class="sub ${delta>0?'up':'down'}">${delta>0?'+':''}${delta.toFixed(1)} j vs mois précédent</div>` : ''}
+    <div class="stats-row" style="margin-top:12px;">
+      <div><div class="label">Stock</div><div style="font-weight:600;">${stockLast.toLocaleString('fr-FR')}</div><div class="sub ${evoStockLast>0?'up':'down'}">${fmtEvo(evoStockLast)}</div></div>
+      <div><div class="label">Entrants</div><div style="font-weight:600;">${entrantsLast.toLocaleString('fr-FR')}</div><div class="sub ${evoEntrantsLast>0?'up':'down'}">${fmtEvo(evoEntrantsLast)}</div></div>
+      <div><div class="label">Sortants</div><div style="font-weight:600;">${sortantsLast.toLocaleString('fr-FR')}</div><div class="sub ${evoSortantsLast>0?'up':'down'}">${fmtEvo(evoSortantsLast)}</div></div>
+    </div>
+    <div class="stats-row" style="margin-top:12px;">
+      <div><div class="label">Taux de traitement</div><div style="font-weight:600;">${tauxLast.toFixed(1)}%</div></div>
+      <div><div class="label">ETPO</div><div style="font-weight:600;">${etpoLast.toLocaleString('fr-FR')}</div></div>
+    </div>
+  `;
+  grid.appendChild(rightPanel);
+  content.appendChild(grid);
+
+  drawTrend(seriesNames, seriesData, periods);
+
+  // legend
+  const legendBox = document.getElementById('legendBox');
+  legendBox.innerHTML = seriesNames.map((name,i)=>
+    `<span><i class="dot" style="background:${COLORS[i%COLORS.length]}"></i>${name}</span>`
+  ).join('');
+
+  // table
+  const tablePanel = document.createElement('div');
+  tablePanel.className = 'panel';
+  tablePanel.style.marginTop = '0';
+  let rowsHtml = '';
+  seriesNames.forEach(name=>{
+    periods.forEach(pk=>{
+      const d = seriesData[name][pk];
+      if(!d) return;
+      rowsHtml += `<tr>
+        <td>${groupField ? name : ''} ${periodLabelFromKey(pk)}</td>
+        <td>${d.entrants.toLocaleString('fr-FR')}</td>
+        <td>${d.sortants.toLocaleString('fr-FR')}</td>
+        <td>${d.stock.toLocaleString('fr-FR')}</td>
+        <td>${d.delai.toFixed(1)}</td>
+        <td>${d.efficience.toFixed(1)}%</td>
+        <td>${d.taux.toFixed(1)}%</td>
+        <td>${d.etpo.toLocaleString('fr-FR')}</td>
+      </tr>`;
+    });
+  });
+  tablePanel.innerHTML = `<div class="label">Détail par période${groupField ? ' et '+groupField.toLowerCase() : ''}</div>
+    <table>
+      <thead><tr><th>Période</th><th>Entrants</th><th>Sortants</th><th>Stock</th><th>Délai (j)</th><th>Efficience</th><th>Taux</th><th>ETPO</th></tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>`;
+  content.appendChild(tablePanel);
+}
+
+function periodLabelFromKey(pk){
+  const [y,m] = pk.split('-');
+  const months=['Janv','Fév','Mars','Avr','Mai','Juin','Juil','Août','Sept','Oct','Nov','Déc'];
+  return months[parseInt(m,10)-1] + ' ' + y;
+}
+
+function drawTrend(seriesNames, seriesData, periods){
+  const svg = document.getElementById('trendSvg');
+  const W=1000,H=180,padL=36,padR=10,padT=10,padB=24;
+  let maxVal = 1;
+  seriesNames.forEach(name=>periods.forEach(pk=>{
+    const d = seriesData[name][pk];
+    if(d) maxVal = Math.max(maxVal, d.delai);
+  }));
+  maxVal = Math.ceil(maxVal*1.15);
+
+  const stepX = periods.length>1 ? (W-padL-padR)/(periods.length-1) : 0;
+  const scaleY = v => H-padB - (v/maxVal)*(H-padT-padB);
+
+  let svgContent = `<line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="#c9bfa5" stroke-width="1"/>`;
+  // y axis labels
+  for(let i=0;i<=3;i++){
+    const v = (maxVal/3*i);
+    const y = scaleY(v);
+    svgContent += `<text x="4" y="${y+3}" font-size="9" fill="#59697a" font-family="IBM Plex Mono">${v.toFixed(0)}</text>`;
+    svgContent += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="#e9e3d3" stroke-width="1"/>`;
+  }
+
+  seriesNames.forEach((name,si)=>{
+    let path=''; let dots='';
+    let i=0;
+    periods.forEach(pk=>{
+      const d = seriesData[name][pk];
+      if(!d) return;
+      const x = padL + i*stepX;
+      const y = scaleY(d.delai);
+      path += (path===''?'M':'L') + x.toFixed(1)+','+y.toFixed(1)+' ';
+      dots += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.8" fill="${COLORS[si%COLORS.length]}"><title>${name} — ${periodLabelFromKey(pk)}: ${d.delai.toFixed(1)}j</title></circle>`;
+      i++;
+    });
+    svgContent += `<path d="${path}" fill="none" stroke="${COLORS[si%COLORS.length]}" stroke-width="2"/>${dots}`;
+  });
+
+  // x labels (first, middle, last)
+  if(periods.length){
+    [0, Math.floor(periods.length/2), periods.length-1].forEach(idx=>{
+      if(idx<0) return;
+      const x = padL + idx*stepX;
+      svgContent += `<text x="${x}" y="${H-6}" font-size="9" fill="#59697a" font-family="IBM Plex Mono" text-anchor="middle">${periodLabelFromKey(periods[idx])}</text>`;
+    });
+  }
+
+  svg.innerHTML = svgContent;
+}
+
+['perSel','bureauSel','celluleSel'].forEach(id=>{
+  document.getElementById(id).addEventListener('change', render);
+});
+
+// --- Grist wiring ---
+grist.ready({
+  requiredAccess: 'read table',
+  columns: [
+    {name:'Perimetre', title:'Périmètre'},
+    {name:'Bureau', title:'Bureau'},
+    {name:'Cellule', title:'Cellule'},
+    {name:'Mois', title:'Mois'},
+    {name:'Annee', title:'Année'},
+    {name:'Flux_Entrants', title:'Flux entrants'},
+    {name:'Evolution_Flux_Entrants', title:'Évolution flux entrants', optional:true},
+    {name:'Stock', title:'Stock'},
+    {name:'Evolution_Stock', title:'Évolution stock', optional:true},
+    {name:'Flux_Sortants', title:'Flux sortants'},
+    {name:'Evolution_Flux_Sortants', title:'Évolution flux sortants', optional:true},
+    {name:'Delai_Traitement', title:'Délai de traitement (jours)'},
+    {name:'ETPO', title:'ETPO', optional:true},
+    {name:'Efficience', title:'Efficience'},
+    {name:'Taux_Traitement', title:'Taux de traitement'}
+  ]
+});
+
+grist.onRecords((records, mappings) => {
+  const mapped = grist.mapColumnNames(records, mappings) || records;
+  allRows = mapped.filter(r => r.Perimetre && r.Mois != null && r.Annee != null);
+  render();
+});
+</script>
+</body>
+</html>
